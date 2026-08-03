@@ -1,14 +1,8 @@
 # PushEngage React Native SDK — codegen failure on New Architecture
 
-Minimal reproduction: **`@pushengage/pushengage-react-native@1.0.0` cannot be built in any React
-Native app using the New Architecture.** Its TurboModule spec uses index-signature object types,
-which React Native's codegen cannot represent. Codegen runs during `pod install`, so the failure
-is fatal for the **entire project** — not just for PushEngage — and the iOS app becomes
-unbuildable.
-
-This repo exists so the problem can be verified independently, in three commands.
-
----
+Minimal reproduction: **`@pushengage/pushengage-react-native@1.0.0` fails React Native codegen on
+the New Architecture.** Codegen runs during `pod install`, and the failure aborts it for the
+entire project, so the iOS app cannot be built.
 
 ## Reproduce
 
@@ -21,7 +15,7 @@ npx expo prebuild --platform ios --clean
 
 Requires macOS with Xcode and CocoaPods.
 
-### Expected failure
+## Error
 
 ```
 - Installing CocoaPods...
@@ -29,6 +23,10 @@ Requires macOS with Xcode and CocoaPods.
 Command `pod install` failed.
 └─ Cause: Invalid `Podfile` file: [!] node ./../node_modules/react-native/scripts/generate-codegen-artifacts.js …
 
+[Codegen] Analyzing package.json
+[Codegen] Searching for codegen-enabled libraries in the app.
+[Codegen] The "codegenConfig" field is not defined in package.json. Assuming there is nothing to generate at the app level.
+[Codegen] Searching for codegen-enabled libraries in react-native.config.js
 [Codegen] Found @pushengage/pushengage-react-native
 [Codegen] Found react-native-gesture-handler
 [Codegen] Found react-native-reanimated
@@ -51,13 +49,12 @@ Command `pod install` failed.
 pod install --repo-update --ansi exited with non-zero code: 1
 ```
 
-### Note the misleading surface error
+Note that the surface error is `Invalid Podfile file` at `use_react_native!`, which does not
+mention PushEngage — the cause is in the `[Codegen]` output above it.
 
-The failure is reported as **`Invalid Podfile file` at `use_react_native!`**, with no indication
-that PushEngage is involved — the real cause is buried in the `[Codegen]` output above it. This
-cost us a lot of time to trace and is worth improving in its own right.
+### Reproducing the parse error alone
 
-### Reproducing the parse alone (no CocoaPods needed)
+Without CocoaPods, the failing spec can be passed straight to the codegen CLI:
 
 ```bash
 node node_modules/@react-native/codegen/lib/cli/combine/combine-js-to-schema-cli.js \
@@ -72,9 +69,14 @@ TypeScript type annotation 'TSTypeLiteral' is unsupported in NativeModule specs.
     at Array.map (<anonymous>)
     at emitUnion (.../@react-native/codegen/lib/parsers/parsers-primitives.js:332:43)
     at translateTypeAnnotation (.../@react-native/codegen/lib/parsers/typescript/modules/index.js:383:14)
+    at translateTypeAnnotation (.../@react-native/codegen/lib/parsers/typescript/modules/index.js:315:29)
+    at guard (.../@react-native/codegen/lib/parsers/utils.js:30:14)
+    at translateFunctionTypeAnnotation (.../@react-native/codegen/lib/parsers/parsers-commons.js:276:25)
+    at buildPropertySchema (.../@react-native/codegen/lib/parsers/parsers-commons.js:389:7)
 ```
 
----
+The first reported node is at `src/NativePushengageReactNative.ts:395` (`trackEvent`). It is
+raised as `parsingErrors[0]`, so it is the first of several rather than the only one.
 
 ## Environment
 
@@ -95,15 +97,11 @@ Scaffolded with:
 npx create-expo-app@latest --template default@sdk-57
 ```
 
-The **only** changes are:
-
-1. `@pushengage/pushengage-react-native@1.0.0` added to `dependencies` (pinned exactly)
-2. this `README.md`
-
-Everything else — including `src/`, `scripts/`, `.vscode/`, `AGENTS.md`, `CLAUDE.md` and
-`.claude/` — is exactly as the template generates it. Nothing was tidied, so the tree can be
-diffed against a fresh scaffold. `ios/` and `android/` are gitignored because Expo regenerates
-them (Continuous Native Generation).
+The **only** changes are `@pushengage/pushengage-react-native@1.0.0` added to `dependencies`
+(pinned exactly), and this `README.md`. Everything else — including `src/`, `scripts/`,
+`.vscode/`, `AGENTS.md`, `CLAUDE.md` and `.claude/` — is exactly as the template generates it, so
+the tree can be diffed against a fresh scaffold. `ios/` and `android/` are gitignored because Expo
+regenerates them (Continuous Native Generation).
 
 One cosmetic edit: `ios.bundleIdentifier` in `app.json` is set to `com.example.perepro`.
 `expo prebuild` generates that value from whichever account is logged in, so it is normalised here
@@ -111,122 +109,5 @@ rather than carrying ours. It has no bearing on the failure.
 
 ---
 
-## Root cause
-
-React Native's codegen has no representation for index-signature object types
-(`{ [key: string]: string }`), nor for inline object literals nested inside unions. Both appear
-throughout `src/NativePushengageReactNative.ts`. The first failing node is in `trackEvent`, whose
-parameter is a union containing a nested object — but the parser throws `parsingErrors[0]`, so it
-is the first of several rather than the only one.
-
-**12 affected members:**
-
-`onValueChanged` · `onFcmConfigError` · `sendTriggerEvent` · `sendGoal` · `addAlert` ·
-`getSubscriberDetails` · `getInitialNotification` · `getSubscriberAttributes` ·
-`addSubscriberAttributes` · `setSubscriberAttributes` · `identify` · `trackEvent`
-
-Codegen does support object types with **explicitly declared members**; it is specifically index
-signatures it cannot represent.
-
-## Why the two apparent workarounds do not apply
-
-Both were investigated by reading React Native 0.86's own build scripts. Neither works — noted
-here so the issue isn't mistakenly considered already-handled.
-
-### 1. `codegenConfig.includesGeneratedCode: true`
-
-The package **already sets this** and ships `ios/generated/` and `android/generated/`. It does not
-help.
-
-In `react-native/scripts/codegen/generate-artifacts-executor/index.js`:
-
-```js
-const schemaInfos = generateSchemaInfos(libraries);        // parses EVERY spec
-generateNativeCode(
-  reactCodegenOutputPath,
-  schemaInfos.filter(schemaInfo =>
-    mustGenerateNativeCode(projectRoot, schemaInfo),        // skip check runs AFTER
-  ),
-  …
-);
-```
-
-`generateSchemaInfos()` parses every codegen-enabled library unconditionally; only then does the
-filter decide which ones to emit code for. The parse throws before the flag is ever consulted.
-The flag skips *code generation*, not *schema parsing*.
-
-The build log above confirms it empirically — `[Codegen] Processing RNPushengageReactNativeSpec`
-appears despite the flag being set.
-
-### 2. Disabling the library in `react-native.config.js`
-
-Setting `platforms: { ios: null, android: null }` does stop the crash, but
-`findDisabledLibrariesByPlatform` (`utils.js:466`) keys off exactly the same switch that controls
-autolinking:
-
-```js
-return Object.keys(dependencies).filter(
-  dependency => dependencies[dependency].platforms?.[platform] === null,
-);
-```
-
-So the build succeeds with the native module **unlinked** and the SDK silently does nothing. That
-is a quieter failure, not a workaround.
-
-## Scope: this looks like a TypeScript-only problem
-
-The Objective-C protocol PushEngage already ships in
-`ios/generated/RNPushengageReactNativeSpec/RNPushengageReactNativeSpec.h` declares these
-parameters as plain collections:
-
-```objc
-- (void)sendTriggerEvent:(NSDictionary *)trigger
-- (void)getSubscriberDetails:(NSArray * _Nullable)values
-- (void)addDynamicSegment:(NSArray *)segments
-- (void)identify:(NSDictionary *)fields
-- (void)trackEvent:(NSDictionary *)event
-```
-
-Since the native side already works in terms of `NSDictionary *` / `NSArray *`, a
-codegen-representable spec should be achievable without changing the Objective-C or Kotlin
-implementations. We have not shipped a patch here — the right representation for your public API
-is your call.
-
----
-
-## Two asks
-
-### 1. Publish a codegen-compatible spec
-
-The SDK's README badges **React Native >= 0.78** and lists **"New Architecture Ready — supports
-React Native's Turbo Modules"** as a feature. On RN 0.78+ the New Architecture is the default, so
-as published the SDK cannot be used in any configuration it advertises support for. Version
-`0.0.1` (pre-TurboModule) is the only installable alternative and is documented as being for
-RN 0.77 and below — so there is currently no working combination.
-
-A clearer codegen error would also help, given the misleading `Invalid Podfile file` surface.
-
-### 2. An official Expo config plugin
-
-The [Expo guide](https://www.pushengage.com/api/mobile-sdk/react-native/expo-guide) offers a
-sample local plugin that sets one `Info.plist` key and one Android permission, and states that
-native capabilities require manual configuration after `expo prebuild`.
-
-That is not viable for Continuous Native Generation projects — the default for Expo apps — where
-`ios/` and `android/` are gitignored and regenerated on every cloud build. Manual native edits are
-silently discarded, with no error.
-
-An official config plugin generating the iOS Notification Service Extension target, the App Group,
-and the `aps-environment` entitlement (comparable to `onesignal-expo-plugin`) would make the SDK
-usable on Expo/EAS without every adopter reimplementing it.
-
----
-
-## Why we published this
-
-We evaluated PushEngage specifically for its HubSpot integration, which our marketing workflows
-require. We were unable to ship it and have removed push notifications from our v1 release. We
-would prefer to use PushEngage and will re-evaluate once the spec is codegen-compatible.
-
-Maintained by [SE1FMADE](https://se1fmade.io). Everything above was verified on 2026-08-03 against
-`@pushengage/pushengage-react-native@1.0.0`.
+Published by [SE1FMADE](https://se1fmade.io) so the failure can be reproduced independently.
+Verified 2026-08-03 against `@pushengage/pushengage-react-native@1.0.0`.
