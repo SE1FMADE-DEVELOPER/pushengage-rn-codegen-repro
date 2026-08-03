@@ -6,11 +6,7 @@ which React Native's codegen cannot represent. Codegen runs during `pod install`
 is fatal for the **entire project** — not just for PushEngage — and the iOS app becomes
 unbuildable.
 
-**A TypeScript-only fix is included and verified.** Replacing 12 type annotations with codegen's
-`UnsafeObject` makes `pod install` succeed. The generated Objective-C protocol comes out
-**byte-identical** to the one PushEngage already ships, so no native code needs to change.
-
-This repo exists so both the problem and the fix can be verified independently, in three commands.
+This repo exists so the problem can be verified independently, in three commands.
 
 ---
 
@@ -103,7 +99,6 @@ The **only** changes are:
 
 1. `@pushengage/pushengage-react-native@1.0.0` added to `dependencies` (pinned exactly)
 2. this `README.md`
-3. the `fix/` directory
 
 Everything else — including `src/`, `scripts/`, `.vscode/`, `AGENTS.md`, `CLAUDE.md` and
 `.claude/` — is exactly as the template generates it. Nothing was tidied, so the tree can be
@@ -129,6 +124,9 @@ is the first of several rather than the only one.
 `onValueChanged` · `onFcmConfigError` · `sendTriggerEvent` · `sendGoal` · `addAlert` ·
 `getSubscriberDetails` · `getInitialNotification` · `getSubscriberAttributes` ·
 `addSubscriberAttributes` · `setSubscriberAttributes` · `identify` · `trackEvent`
+
+Codegen does support object types with **explicitly declared members**; it is specifically index
+signatures it cannot represent.
 
 ## Why the two apparent workarounds do not apply
 
@@ -175,95 +173,11 @@ return Object.keys(dependencies).filter(
 So the build succeeds with the native module **unlinked** and the SDK silently does nothing. That
 is a quieter failure, not a workaround.
 
----
+## Scope: this looks like a TypeScript-only problem
 
-## Verified fix — TypeScript only
-
-Patch in [`fix/`](fix/). Applying it makes `pod install` complete:
-
-```
-- Installing CocoaPods...
-✔ Installed CocoaPods
-```
-
-with all three pods resolving in `Podfile.lock`:
-
-```
-- PushEngage (1.0.0)
-- PushEngageExtension (1.0.0)
-- pushengage-react-native (1.0.0)
-```
-
-The change replaces every index-signature object type with codegen's `UnsafeObject`, in one file:
-
-```diff
--import type { EventEmitter } from 'react-native/Libraries/Types/CodegenTypes';
-+import type { EventEmitter, UnsafeObject } from 'react-native/Libraries/Types/CodegenTypes';
-
-   readonly onValueChanged: EventEmitter<{
-     deepLink: string;
--    data: { [key: string]: string };
-+    data: UnsafeObject;
-   }>;
-
--  sendTriggerEvent: (trigger: {
--    [key: string]: string;
--  }) => Promise<string | null>;
-+  sendTriggerEvent: (trigger: UnsafeObject) => Promise<string | null>;
-
--  sendGoal: (goal: {
--    [key: string]: string | number;
--  }) => Promise<string | null>;
-+  sendGoal: (goal: UnsafeObject) => Promise<string | null>;
-
--  addAlert: (alert: {
--    [key: string]: string | number | undefined;
--  }) => Promise<string | null>;
-+  addAlert: (alert: UnsafeObject) => Promise<string | null>;
-
-   getSubscriberDetails: (
-     values: string[] | null
--  ) => Promise<{ [key: string]: string | number | boolean } | null>;
-+  ) => Promise<UnsafeObject | null>;
-
--  getSubscriberAttributes: () => Promise<{
--    [key: string]: string | number | boolean;
--  } | null>;
-+  getSubscriberAttributes: () => Promise<UnsafeObject | null>;
-
--  addSubscriberAttributes: (attributes: {
--    [key: string]: string;
--  }) => Promise<string | null>;
-+  addSubscriberAttributes: (attributes: UnsafeObject) => Promise<string | null>;
-
--  setSubscriberAttributes: (attributes: {
--    [key: string]: string;
--  }) => Promise<string | null>;
-+  setSubscriberAttributes: (attributes: UnsafeObject) => Promise<string | null>;
-
--  identify: (fields: {
--    [key: string]: string | number | boolean;
--  }) => Promise<void>;
-+  identify: (fields: UnsafeObject) => Promise<void>;
-
--  trackEvent: (event: {
--    [key: string]:
--      | string
--      | { [key: string]: string | number | boolean }
--      | undefined;
--  }) => Promise<void>;
-+  trackEvent: (event: UnsafeObject) => Promise<void>;
-```
-
-(`getInitialNotification` and `onFcmConfigError` take the same treatment for their `data` field.)
-
-`EventEmitter<{ deepLink: string; data: UnsafeObject }>` parses fine — no named type alias is
-required, though one would read better.
-
-### No native code needs to change
-
-We diffed the freshly generated protocol against the one shipped in
-`ios/generated/RNPushengageReactNativeSpec/RNPushengageReactNativeSpec.h`. They are **identical**:
+The Objective-C protocol PushEngage already ships in
+`ios/generated/RNPushengageReactNativeSpec/RNPushengageReactNativeSpec.h` declares these
+parameters as plain collections:
 
 ```objc
 - (void)sendTriggerEvent:(NSDictionary *)trigger
@@ -273,20 +187,10 @@ We diffed the freshly generated protocol against the one shipped in
 - (void)trackEvent:(NSDictionary *)event
 ```
 
-`UnsafeObject` maps to `NSDictionary *` / `NSArray *` — exactly what the existing Objective-C and
-Kotlin implementations already expect. So this is a TypeScript-only change with no behavioural or
-ABI impact.
-
-### Trade-off
-
-`UnsafeObject` gives up compile-time typing at the bridge. If PushEngage would rather keep the
-types, the alternative is named type aliases with explicitly declared fields — codegen supports
-object types with declared members; it is only *index signatures* it cannot represent. Either way
-the fix is confined to this one file.
-
-### Verify it yourself
-
-See [`fix/README.md`](fix/README.md).
+Since the native side already works in terms of `NSDictionary *` / `NSArray *`, a
+codegen-representable spec should be achievable without changing the Objective-C or Kotlin
+implementations. We have not shipped a patch here — the right representation for your public API
+is your call.
 
 ---
 
